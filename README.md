@@ -1,56 +1,183 @@
-## Классификация лиц персонажей (PyTorch + Torchvision)
+# Классификация аниме-персонажей по изображению лица
 
-Датасет взят с платформы kaggle: https://www.kaggle.com/competitions/one-punch-man/overview
+Учебный проект: классификация изображений на PyTorch с transfer learning.
+6 классов, 180 изображений, бенчмарк архитектур.
 
-Поддерживаемые модели: `resnet18`, `resnet34`, `mobilenet_v3_small`, `efficientnet_b0`.
+**Что это НЕ является.** Это не распознавание лиц. Распознавание (верификация) — это
+«один ли человек на двух фото», модель с эмбеддингами и метриками FAR/FRR. Здесь
+другая задача: одно изображение → один из фиксированных классов. Нового персонажа
+модель не узнает без переобучения.
 
-### Ключевые возможности
-- Бенчмарк нескольких моделей: `--benchmark a,b,c`
-- Авто-выбор лучшей модели и финальное дообучение: `--auto_select`
-- Размораживание бэкбона, CosineAnnealingLR, label smoothing, early stopping
-- Графики: `plots/class_distribution.png`, `plots/loss_acc_<model>.png`
-- Сводка: `results.csv`
+---
 
-### Установка (GPU CUDA 12.1)
+## Результаты
+
+| Модель | img_size | Эпох | Val accuracy | Val macro-F1 |
+|---|---|---|---|---|
+| ResNet18 | 224 | 30 | **85.9%** | — |
+
+Точность на валидации 85.9%, train accuracy 100% — модель переобучается на 180
+изображениях. Это ожидаемо и является главным ограничением: данных слишком мало.
+Матрица ошибок и кривые обучения лежат в `plots/`.
+
+---
+
+## Что исправлено в этой версии
+
+Прошлая версия содержала баг, который обнулял аугментации:
+
+```python
+# было
+train_dataset, val_dataset = random_split(full_train, [train_size, val_size])
+val_dataset.dataset.transform = eval_tf   # меняет transform у ВСЕГО датасета
+```
+
+`random_split` возвращает `Subset`, и `.dataset` — это исходный датасет целиком.
+Строка меняла трансформацию и для train, и для val: **обучение шло без аугментаций,
+а валидация — с `RandomHorizontalFlip`**. То есть модель валидировалась на случайно
+отражённых картинках, а train не получал регуляризации.
+
+Что сделано:
+
+1. **Раздельные датасеты для train и val.** Трансформации задаются при создании
+   `Dataset`, а не после разбиения.
+2. **Стратифицированное разбиение** через `train_test_split(..., stratify=...)`.
+   Раньше `random_split` мог оставить класс без представителей в валидации.
+3. **Дискриминативный learning rate**: бэкбон учится в 10 раз медленнее головы.
+4. **BatchNorm в eval, пока бэкбон заморожен.** Иначе статистика батчей ломает
+   предобученные признаки при маленьком батче.
+5. **CosineAnnealingLR** вместо `ReduceLROnPlateau` — плавнее и предсказуемее.
+6. **Macro-F1 как основная метрика** выбора модели, а не accuracy.
+7. **Матрица ошибок и per-class precision/recall** — видно, какие классы путаются.
+8. **K-fold кросс-валидация** с OOF-предсказаниями: честная оценка на 180 изображениях
+   вместо одного случайного сплита.
+9. **TTA** (усреднение с горизонтальным отражением) на инференсе.
+10. **AMP и `torch.amp.GradScaler`** для GPU.
+11. **Единый `results.csv`** с метриками всех прогонов, без дублей.
+12. **`--dry_run`** для проверки данных и разбиения до обучения.
+
+---
+
+## Установка
+
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1  # если политика запрещает, используйте: powershell -ExecutionPolicy Bypass -File .\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 pip install -r requirements.txt
 ```
 
-### Запуск одной модели
-```powershell
-python neiro_fase.py --model resnet34 --epochs 20
+Для CPU: `pip install torch torchvision` без `--index-url`.
+
+---
+
+## Данные
+
+Ожидается манифест `train.csv` с колонками:
+
+```csv
+id,path,class
+0,train/Гароу/02b8c857....jpg,Гароу
+1,train/Генос/07ab564d....jpg,Генос
 ```
 
-### Авто-выбор лучшей модели и длинное обучение
-Сначала сравнить несколько моделей, затем дообучить лучшую дольше и сделать сабмишн:
-```powershell
-python neiro_fase.py --auto_select --benchmark resnet18,resnet34,mobilenet_v3_small,efficientnet_b0 --epochs 3 --epochs_long 20
-```
-Флаги тонкой настройки:
-- `--label_smoothing 0.05`
-- `--unfreeze_epoch 1` (когда размораживать бэкбон)
-- `--patience 5` (ранняя остановка по валидации)
+Пути могут быть абсолютными или относительными.
 
-### Быстрый бенчмарк (sanity check)
+Альтернатива — раскладка по папкам `train/<класс>/*.jpg`, тогда передай `--train_dir`.
+
+Проверить данные и разбиение, не обучая:
+
 ```powershell
-python neiro_fase.py --benchmark resnet18,resnet34,mobilenet_v3_small --epochs 2 --quick
+python neiro_fase.py --manifest train.csv --dry_run
 ```
 
-### Результаты и графики
-- `results.csv` — сравнение моделей (best_val_acc, last_* метрики)
-- `plots/loss_acc_<model>.png` — кривые обучения
-- `plots/class_distribution.png` — распределение классов
-- Лучший чекпоинт: `model_best_<model>.pth`
+---
 
-### Как добиться высокой точности
-- Увеличьте `--epochs_long` (например, 30–50) и/или `--img_size` (256–320)
-- Проверьте баланс классов; при сильном дисбалансе используйте `WeightedRandomSampler`
-- Используйте GPU и увеличьте `batch_size` до максимально возможного
-- Для более высоких результатов попробуйте более мощные модели (`resnet34`, `efficientnet_b0`)
+## Запуск
 
-### Лицензия
+Одна модель:
+
+```powershell
+python neiro_fase.py --manifest train.csv --model resnet18 --epochs 30
+```
+
+Кросс-валидация (честная оценка, рекомендую как основной режим):
+
+```powershell
+python neiro_fase.py --manifest train.csv --model resnet18 --folds 5 --epochs 30 --tta
+```
+
+Бенчмарк архитектур:
+
+```powershell
+python neiro_fase.py --manifest train.csv --benchmark resnet18,resnet34,efficientnet_b0,convnext_tiny --epochs 15
+```
+
+Автовыбор лучшей модели и длинное дообучение:
+
+```powershell
+python neiro_fase.py --manifest train.csv --auto_select --epochs 10 --epochs_long 40
+```
+
+---
+
+## Флаги
+
+| Флаг | По умолчанию | Что делает |
+|---|---|---|
+| `--model` | resnet18 | resnet18, resnet34, resnet50, mobilenet_v3_small, efficientnet_b0, densenet121, convnext_tiny, vit_b_16 |
+| `--img_size` | 224 | размер входа; 256–320 обычно даёт прирост |
+| `--epochs` | 30 | число эпох |
+| `--lr` | 3e-4 | learning rate головы |
+| `--backbone_lr_mult` | 0.1 | во сколько раз медленнее учится бэкбон |
+| `--weight_decay` | 5e-4 | L2-регуляризация |
+| `--label_smoothing` | 0.05 | сглаживание меток |
+| `--unfreeze_epoch` | 1 | когда размораживать бэкбон |
+| `--patience` | 8 | терпение ранней остановки |
+| `--monitor` | f1 | acc / f1 / loss |
+| `--folds` | 0 | K-fold (0 = один сплит) |
+| `--tta` | выкл | усреднение с отражением |
+| `--class_weights` | выкл | веса классов при дисбалансе |
+| `--out_dir` | . | куда писать модели и отчёты |
+| `--dry_run` | выкл | проверить данные без обучения |
+
+---
+
+## Что сохраняется
+
+```
+results.csv                     сводка всех прогонов
+model_best_<tag>.pth            веса (state_dict + classes + img_size)
+confusion_<tag>.png             матрица ошибок
+curves_<tag>.png                кривые loss / accuracy / F1
+oof_<model>.csv                 OOF-предсказания (при --folds)
+cv_summary_<model>.json         метрики кросс-валидации
+submission.csv                  предсказания для test_dir
+```
+
+---
+
+## Как поднять метрику дальше
+
+В порядке отдачи:
+
+1. **Больше данных.** 180 изображений — главное ограничение. Аугментации не заменяют
+   данные. Ищите исходный датасет целиком (в нём было заметно больше картинок).
+2. **Кросс-валидация вместо одного сплита.** На 36 валидационных изображениях один
+   пример стоит 2.8% accuracy — оценка шумит сильнее, чем разница между моделями.
+3. **`--img_size 288` или 320.** Мелкие детали (глаза, причёска) начинают играть роль.
+4. **`--model convnext_tiny` или `resnet50`.** На маленьком датасете может не помочь,
+   поэтому проверяйте через `--benchmark`, а не на веру.
+5. **Ансамбль по фолдам.** При `--folds 5` предсказания теста усредняются по пяти
+   моделям — это бесплатный прирост.
+6. **Mixup / CutMix.** Регуляризация, которая работает на малых датасетах.
+
+Чего делать не стоит: гнаться за 95%+ на 180 изображениях. Скорее всего это будет
+подгонка под валидацию, а не реальное качество.
+
+---
+
+## Лицензия
+
 MIT
