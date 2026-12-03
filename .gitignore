@@ -35,3 +35,8 @@ Thumbs.db
 *.log
 *.tmp
 **/__MACOSX/
+
+# Графики отчётов всё же коммитим — это доказательство работы модели
+!plots/
+!plots/*.png
+!sample_gallery.png

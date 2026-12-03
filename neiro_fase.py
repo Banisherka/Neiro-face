@@ -90,6 +90,9 @@ class TrainConfig:
     out_dir: str = "."
     quick: bool = False
     class_weights: bool = False
+    mixup_alpha: float = 0.0
+    cutmix_alpha: float = 0.0
+    mix_prob: float = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -356,8 +359,37 @@ def plot_curves(history: Dict[str, List[float]], path: str, title: str) -> None:
 # Обучение
 # ---------------------------------------------------------------------------
 
+def mixup_batch(images: torch.Tensor, labels: torch.Tensor, alpha: float):
+    lam = float(np.random.beta(alpha, alpha))
+    index = torch.randperm(images.size(0), device=images.device)
+    mixed = lam * images + (1.0 - lam) * images[index]
+    return mixed, labels, labels[index], lam
+
+
+def cutmix_batch(images: torch.Tensor, labels: torch.Tensor, alpha: float):
+    lam = float(np.random.beta(alpha, alpha))
+    index = torch.randperm(images.size(0), device=images.device)
+    height, width = images.size(2), images.size(3)
+    ratio = np.sqrt(1.0 - lam)
+    box_h, box_w = int(height * ratio), int(width * ratio)
+    if box_h < 1 or box_w < 1:
+        return mixup_batch(images, labels, alpha)
+    center_y = np.random.randint(height)
+    center_x = np.random.randint(width)
+    y1 = max(0, center_y - box_h // 2)
+    y2 = min(height, center_y + box_h // 2)
+    x1 = max(0, center_x - box_w // 2)
+    x2 = min(width, center_x + box_w // 2)
+    mixed = images.clone()
+    mixed[:, :, y1:y2, x1:x2] = images[index, :, y1:y2, x1:x2]
+    lam = 1.0 - ((y2 - y1) * (x2 - x1) / (height * width))
+    return mixed, labels, labels[index], lam
+
+
 def run_epoch(model, loader, criterion, device, optimizer=None,
-              scaler=None, use_amp=False, max_batches=None):
+              scaler=None, use_amp=False, max_batches=None,
+              mixup_alpha: float = 0.0, cutmix_alpha: float = 0.0,
+              mix_prob: float = 0.5):
     training = optimizer is not None
     model.train(training)
     total_loss, correct, total = 0.0, 0, 0
@@ -372,11 +404,22 @@ def run_epoch(model, loader, criterion, device, optimizer=None,
         if training:
             optimizer.zero_grad(set_to_none=True)
 
+        targets_a, targets_b, lam = labels, None, 1.0
+        if training and (mixup_alpha > 0 or cutmix_alpha > 0) and \
+                float(np.random.rand()) < mix_prob:
+            if cutmix_alpha > 0 and (mixup_alpha <= 0 or np.random.rand() < 0.5):
+                images, targets_a, targets_b, lam = cutmix_batch(images, labels, cutmix_alpha)
+            else:
+                images, targets_a, targets_b, lam = mixup_batch(images, labels, mixup_alpha)
+
         with torch.set_grad_enabled(training):
             with torch.autocast(device_type=device.split(":")[0],
                                 enabled=use_amp and device.startswith("cuda")):
                 logits = model(images)
-                loss = criterion(logits, labels)
+                if targets_b is not None:
+                    loss = lam * criterion(logits, targets_a) + (1.0 - lam) * criterion(logits, targets_b)
+                else:
+                    loss = criterion(logits, labels)
             if training:
                 if scaler is not None and use_amp:
                     scaler.scale(loss).backward()
@@ -451,7 +494,7 @@ def fit(cfg: TrainConfig, train_frame: pd.DataFrame, val_frame: pd.DataFrame,
     scaler = torch.amp.GradScaler("cuda", enabled=cfg.use_amp and device.startswith("cuda"))
 
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": [], "val_f1": []}
-    best_score = -float("inf") if cfg.monitor != "loss" else float("inf")
+    best_score = -float("inf")
     best_epoch = 0
     best_state = None
     epochs_no_improve = 0
@@ -473,6 +516,7 @@ def fit(cfg: TrainConfig, train_frame: pd.DataFrame, val_frame: pd.DataFrame,
         train_loss, train_acc, _, _, _ = run_epoch(
             model, train_loader, criterion, device, optimizer, scaler,
             cfg.use_amp, max_batches,
+            cfg.mixup_alpha, cfg.cutmix_alpha, cfg.mix_prob,
         )
         if backbone_frozen:
             set_bn_eval(model)
@@ -494,7 +538,7 @@ def fit(cfg: TrainConfig, train_frame: pd.DataFrame, val_frame: pd.DataFrame,
                   f"val loss {val_loss:.4f} acc {val_acc:.3f} f1 {val_f1:.3f}")
 
         score = {"acc": val_acc, "f1": val_f1, "loss": -val_loss}[cfg.monitor]
-        improved = score > best_score if cfg.monitor != "loss" else score > best_score
+        improved = score > best_score
         if improved:
             best_score = score
             best_epoch = epoch
@@ -720,6 +764,12 @@ def parse_args() -> TrainConfig:
     parser.add_argument("--tta", action="store_true")
     parser.add_argument("--no_amp", action="store_true")
     parser.add_argument("--class_weights", action="store_true")
+    parser.add_argument("--mixup", type=float, default=0.0,
+                        help="alpha для Mixup, например 0.4 (0 = выключен)")
+    parser.add_argument("--cutmix", type=float, default=0.0,
+                        help="alpha для CutMix, например 1.0 (0 = выключен)")
+    parser.add_argument("--mix_prob", type=float, default=0.5,
+                        help="вероятность применить Mixup/CutMix к батчу")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out_dir", type=str, default=".")
@@ -749,6 +799,9 @@ def parse_args() -> TrainConfig:
         tta=args.tta,
         use_amp=not args.no_amp,
         class_weights=args.class_weights,
+        mixup_alpha=args.mixup,
+        cutmix_alpha=args.cutmix,
+        mix_prob=args.mix_prob,
         num_workers=args.num_workers,
         seed=args.seed,
         out_dir=args.out_dir,

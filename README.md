@@ -58,8 +58,47 @@ val_dataset.dataset.transform = eval_tf   # меняет transform у ВСЕГО
 
 ---
 
-## Установка
+## Запуск на Kaggle
 
+В репозитории лежит `kaggle_neiro_fase.ipynb` — готовый ноутбук, который:
+
+1. клонирует репозиторий и проверяет GPU;
+2. сам находит датасет в `/kaggle/input` и собирает манифест;
+3. показывает галерею примеров (проверка, что классы определились верно);
+4. делает `--dry_run`, затем бенчмарк архитектур;
+5. гоняет 5-fold CV с Mixup, CutMix и TTA;
+6. сохраняет `results.csv`, матрицу ошибок и OOF-предсказания в `/kaggle/working`.
+
+Как запустить:
+
+1. Загрузите ноутбук на Kaggle (File → Import Notebook) или создайте новый и вставьте содержимое.
+2. Settings → Accelerator → **GPU T4 x2**.
+3. Settings → Internet → **On** (нужен для `git clone` и весов ImageNet).
+4. Add Data → подключите датасет.
+5. Run All.
+
+Если автоопределение классов ошиблось, в ячейке группировки задайте вручную:
+
+```python
+CLASS_ROOT = Path("/kaggle/input/<датасет>/train/train")
+```
+
+### Что смотреть в результате
+
+Главное — не `val_accuracy` отдельного фолда, а строка из `cv_summary_*.json`:
+
+```
+OOF accuracy       : 0.XXXX
+OOF macro-F1       : 0.XXXX
+Accuracy по фолдам : 0.XXXX ± 0.XXXX
+```
+
+Формулировка для резюме: **«macro-F1 0.XX ± 0.0Y по 5 фолдам»** — честнее, чем одна
+цифра со случайного сплита.
+
+---
+
+## Установка
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -105,7 +144,7 @@ python neiro_fase.py --manifest train.csv --model resnet18 --epochs 30
 Кросс-валидация (честная оценка, рекомендую как основной режим):
 
 ```powershell
-python neiro_fase.py --manifest train.csv --model resnet18 --folds 5 --epochs 30 --tta
+python neiro_fase.py --manifest train.csv --model resnet18 --folds 5 --epochs 30 --tta --mixup 0.4 --cutmix 1.0
 ```
 
 Бенчмарк архитектур:
@@ -139,6 +178,9 @@ python neiro_fase.py --manifest train.csv --auto_select --epochs 10 --epochs_lon
 | `--folds` | 0 | K-fold (0 = один сплит) |
 | `--tta` | выкл | усреднение с отражением |
 | `--class_weights` | выкл | веса классов при дисбалансе |
+| `--mixup` | 0 | alpha для Mixup, например 0.4 |
+| `--cutmix` | 0 | alpha для CutMix, например 1.0 |
+| `--mix_prob` | 0.5 | вероятность применить смешивание к батчу |
 | `--out_dir` | . | куда писать модели и отчёты |
 | `--dry_run` | выкл | проверить данные без обучения |
 
